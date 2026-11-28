@@ -67,7 +67,14 @@ def test_with_two_sessions_of_its_own_a_call_must_say_which():
     assert tools._resolve_session({"session_id": "bbb"}) == "bbb"
 
 
-def test_no_exec_or_screenshot_api_left():
+def test_no_screenshot_api_or_xdotool_left():
     src = open(tools.__file__).read()
-    for gone in ("exec_command_kasm", "get_kasm_screenshot", "xdotool getdisplaygeometry"):
+    for gone in ("get_kasm_screenshot", "xdotool getdisplaygeometry"):
         assert gone not in src
+
+
+def test_exec_api_is_used_only_through_one_non_root_helper():
+    src = open(tools.__file__).read()
+    # 0.6.0 brings exec back for kasm_exec/upload/download, through _exec_shell only, as UID 1000.
+    assert src.count('"exec_command_kasm"') == 1
+    assert '"user": "1000"' in src

@@ -63,6 +63,9 @@ MCP client are the most useful details.
 | `kasm_paste` | Paste text through the session clipboard: fast, exact for any characters. Needs **Allow Clipboard Up** for the user's Kasm group; KasmVNC does not confirm a clipboard, so check the result |
 | `kasm_key` | Keys/shortcuts, e.g. `ctrl+l`, `Return`, `Tab`, `ctrl+plus`; the tool description lists every key name |
 | `kasm_scroll` | Scroll, optionally at a point |
+| `kasm_exec` | Run a shell command in a Linux desktop session as its non-root user; returns `exit_code`, `stdout`, `stderr` (up to 80 s; needs **Sessions Modify**) |
+| `kasm_upload` | Write a file (up to 1 MB) into a Linux desktop session |
+| `kasm_download` | Read a file (up to 1 MB) from a Linux desktop session |
 | `kasm_stop` | Destroy the session. An attached session is released instead and keeps running |
 
 Set `verify_after: true` on `kasm_click`, `kasm_drag`, `kasm_type`, `kasm_paste`, `kasm_key`, or `kasm_scroll` to return a screenshot with the action result. kasm-use looks at the screen just before sending the input, then every half second after it, until the screen has changed and then stayed still for three looks in a row (1 s; a blinking cursor counts as still), for about 4 seconds (the look that ends the wait is not counted). After an Enter (`kasm_key` Return, `kasm_type` with `press_enter` or a newline) or a double-click, which often open a program, it waits at least 3 seconds and about 5 at most: macOS showed nothing new for 1.2-2.3 s between closing Spotlight and drawing the program's window. A large program starting cold can stay invisible longer than that, so such a result also says to look again before repeating the input. The result says `changed`, `settled` and `waited_seconds`. `settled` describes the screen only: a program that takes seconds to open may still appear later, so call `kasm_look` for it. `changed: false` means the desktop has shown no reaction yet; look again before sending the input a second time. Inspect the screenshot to decide whether the action worked.
@@ -80,9 +83,10 @@ What a call costs on the server (measured 2026-11-27 on an Ubuntu Noble session,
   - **Sessions View** — session status and `kasm_list`.
   - **Sessions Delete** — `kasm_stop`.
 
-  It no longer calls Kasm's exec API (**Sessions Modify**) or screenshot API (**Session Recordings
-  View**), so you can remove those if you granted them for 0.2 or earlier. A missing permission shows
-  up as `Unauthorized` from the tool that needs it. Read [Security model](#security-model) first:
+  `kasm_exec`, `kasm_upload` and `kasm_download` (0.6) also need **Sessions Modify**, for Kasm's
+  exec API; without it those three tools answer `Unauthorized` and everything else works. kasm-use
+  does not use the screenshot API (**Session Recordings View**). A missing permission shows up as
+  `Unauthorized` from the tool that needs it. Read [Security model](#security-model) first:
   these permissions are server-wide.
 - Your Kasm **user ID**, so sessions belong to you: Admin → Access Management → Users → open your user;
   the ID is in the page URL.
@@ -202,9 +206,15 @@ So the boundary is kasm-use itself:
   it keeps attachments out of the state file.
 - If VNC rejects a login, kasm-use asks Kasm for a fresh connection URL, checks that it names the
   same session and owner, then retries the connection once before sending any input.
-- **The model never sees the API key or any token**, only the nine tools.
-- **No exec, no screenshot API.** kasm-use doesn't use Kasm's exec API (which can run commands in a
-  session as root) or its screenshot API, so it doesn't need those permissions.
+- **The model never sees the API key or any token**, only the tools.
+- **Exec only in the instance's own Linux sessions, never as root.** `kasm_exec`, `kasm_upload` and
+  `kasm_download` use Kasm's exec API, which (with **Sessions Modify**) could run a command as root in
+  any user's session. kasm-use calls it only for a session it tracks, always as the desktop's user
+  (UID 1000), and refuses Windows and macOS sessions. Kasm's exec API returns no output, so the
+  command writes its output into a hidden folder of the session's `~/Downloads`
+  (`.kasm-exec`), and kasm-use reads it back through that desktop's own KasmVNC web server with the
+  session's login, then deletes it. A workspace with downloads turned off in Kasm refuses these tools.
+  No screenshot API.
 
 What that means for you:
 

@@ -42,10 +42,12 @@ try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None
+import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import ssl
 import stat
 import sys
@@ -1231,6 +1233,225 @@ def kasm_stop(args, **kw):
         return _err(str(e))
 
 
+# ------------------------------------------------------------- commands and files (Linux desktops)
+# Kasm's exec API starts a command in the session's container and returns at once, without its output.
+# Results are written to a hidden folder in the session's Downloads and read back through the
+# desktop's own KasmVNC web server (it serves ~/Downloads), with the session's login token.
+EXEC_DIR = "/home/kasm-user/Downloads/.kasm-exec"
+EXEC_URL_DIR = "Downloads/Downloads/.kasm-exec"
+EXEC_MAX_SECONDS = 80  # a public proxy cuts a response at 100 s; longer work goes in the background
+EXEC_OUTPUT_BYTES = 200_000
+EXEC_COMMAND_BYTES = 32_000
+FILE_MAX_BYTES = 1_000_000
+CHUNK_BYTES = 64_000  # one chunk's base64 stays under Linux's 128 KiB limit for a single argument
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _exec_shell(kid: str, shell: str) -> None:
+    """Start a shell line in the session as its own user (UID 1000). Returns at once."""
+    if "'" in shell:  # only our own fixed text and base64 ever get here
+        raise ValueError("unquoted shell text")
+    _call("exec_command_kasm", kasm_id=kid, user_id=_user(), exec_config={
+        "cmd": f"bash -c '{shell}'", "user": "1000", "workdir": "/home/kasm-user"})
+
+
+def _exec_script(kid: str, rid: str, script: str) -> None:
+    _exec_shell(kid, f"mkdir -p {EXEC_DIR} && echo {_b64(script.encode())} | base64 -d > {EXEC_DIR}/{rid}.sh"
+                     f" && bash {EXEC_DIR}/{rid}.sh")
+
+
+def _linux_session(args: dict) -> str:
+    kid = _ready_session(args)
+    creds = _SESSIONS.get(kid) or {}
+    if _status_file(kid) or creds.get("transport") == "guac" or creds.get("pilot"):
+        raise RuntimeError("Commands and file transfer work only in Linux desktops (Ubuntu Noble and the like), "
+                           "not in Windows or macOS sessions. Use the desktop there instead.")
+    return kid
+
+
+def _fetch(kid: str, name: str, limit: int) -> bytes | None:
+    """One file from the session's result folder, or None while it does not exist yet."""
+    for attempt in (0, 1):
+        creds = _SESSIONS[kid]
+        if not creds.get("path") or not creds.get("session_token"):
+            _refresh_session(kid)
+            creds = _SESSIONS[kid]
+        url = f"{os.environ['KASM_API_URL'].rstrip('/')}/{creds['path'].strip('/')}/{EXEC_URL_DIR}/{name}"
+        req = urllib.request.Request(url, headers={
+            "Cookie": f"username={creds['username']}; session_token={creds['session_token']}"})
+        try:
+            with urllib.request.urlopen(req, timeout=20, context=_CTX) as reply:
+                data = reply.read(limit + 1)
+            if len(data) > limit:
+                raise RuntimeError("The session returned more data than expected.")
+            return data
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code in (401, 403) and not attempt:
+                _refresh_session(kid)  # a new login token, then once more
+                continue
+            raise RuntimeError(f"The desktop refused the download (HTTP {e.code}). Downloads may be "
+                               "turned off for this workspace in Kasm.") from None
+    raise RuntimeError("The desktop refused the download.")
+
+
+def _wait_for(kid: str, name: str, seconds: float) -> bytes | None:
+    deadline = time.monotonic() + seconds
+    pause = 0.3
+    while True:
+        data = _fetch(kid, name, 4096)
+        if data is not None or time.monotonic() >= deadline:
+            return data
+        time.sleep(pause)
+        pause = min(pause * 1.5, 1.0)
+
+
+def _cleanup(kid: str, rid: str) -> None:
+    try:
+        _exec_shell(kid, f"rm -f {EXEC_DIR}/{rid}.*")
+    except Exception:
+        pass  # leftovers sit in a hidden folder of a disposable desktop
+
+
+def _target_path(args: dict) -> str:
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip() or "\x00" in path or len(path) > 1024:
+        raise ValueError("Give path: a file path in the session (relative paths start in /home/kasm-user).")
+    return path
+
+
+def kasm_exec(args, **kw):
+    try:
+        kid = _linux_session(args)
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("Give command: the shell command to run.")
+        if len(command.encode()) > EXEC_COMMAND_BYTES:
+            raise ValueError(f"The command is longer than {EXEC_COMMAND_BYTES} bytes; upload a script with "
+                             "kasm_upload and run that instead.")
+        try:
+            timeout = int(args.get("timeout_seconds", 30))
+        except (TypeError, ValueError):
+            raise ValueError("timeout_seconds must be a number.") from None
+        timeout = max(1, min(timeout, EXEC_MAX_SECONDS))
+        rid = secrets.token_hex(8)
+        script = (f"d={EXEC_DIR}; cd /home/kasm-user\n"
+                  f"echo {_b64(command.encode())} | base64 -d > \"$d/{rid}.cmd\"\n"
+                  f"timeout -k 5 {timeout} bash \"$d/{rid}.cmd\" > \"$d/{rid}.out\" 2> \"$d/{rid}.err\" < /dev/null\n"
+                  "rc=$?\n"
+                  f"o=$(stat -c %s \"$d/{rid}.out\"); e=$(stat -c %s \"$d/{rid}.err\")\n"
+                  f"truncate -s '<{EXEC_OUTPUT_BYTES}' \"$d/{rid}.out\" \"$d/{rid}.err\"\n"
+                  f"echo \"$rc $o $e\" > \"$d/{rid}.rc.t\" && mv \"$d/{rid}.rc.t\" \"$d/{rid}.rc\"\n")
+        started = time.monotonic()
+        _exec_script(kid, rid, script)
+        _keepalive(kid)
+        status = _wait_for(kid, f"{rid}.rc", timeout + 15)
+        if status is None:
+            return _err(f"The command did not report back within {timeout + 15} s. It may still be running; "
+                        "check with another kasm_exec (for example: ps -ef).")
+        try:
+            rc, out_size, err_size = (int(v) for v in status.split())
+        except ValueError:
+            raise RuntimeError("The session returned a malformed result.") from None
+        stdout = _fetch(kid, f"{rid}.out", EXEC_OUTPUT_BYTES) or b""
+        stderr = _fetch(kid, f"{rid}.err", EXEC_OUTPUT_BYTES) or b""
+        _cleanup(kid, rid)
+        result = {"session_id": kid, "exit_code": rc,
+                  "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"),
+                  "seconds": round(time.monotonic() - started, 1)}
+        if rc in (124, 137) and result["seconds"] >= timeout:
+            result["timed_out"] = True
+            result["note"] = (f"Stopped after {timeout} s. For longer work start it in the background "
+                              "(nohup ... > log 2>&1 &) and check on it with another kasm_exec.")
+        for name, size in (("stdout", out_size), ("stderr", err_size)):
+            if size > EXEC_OUTPUT_BYTES:
+                result[f"{name}_truncated_from_bytes"] = size
+        return _ok(**result)
+    except Exception as e:
+        return _err(str(e))
+
+
+def kasm_upload(args, **kw):
+    try:
+        kid = _linux_session(args)
+        path = _target_path(args)
+        text, encoded = args.get("text"), args.get("content_base64")
+        if (text is None) == (encoded is None):
+            raise ValueError("Give exactly one of text or content_base64.")
+        try:
+            data = text.encode() if text is not None else base64.b64decode(encoded, validate=True)
+        except (AttributeError, ValueError):
+            raise ValueError("content_base64 is not valid base64.") from None
+        if len(data) > FILE_MAX_BYTES:
+            raise ValueError(f"The file is larger than {FILE_MAX_BYTES} bytes.")
+        rid = secrets.token_hex(8)
+        chunks = [data[i:i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)] or [b""]
+        for n, chunk in enumerate(chunks):  # Kasm runs these in any order; each lands whole, then counts
+            part = f"{EXEC_DIR}/{rid}.part{n:04d}"
+            write = f"echo {_b64(chunk)} | base64 -d > {part}.t" if chunk else f": > {part}.t"
+            _exec_shell(kid, f"mkdir -p {EXEC_DIR} && {write} && mv {part}.t {part}")
+        digest = hashlib.sha256(data).hexdigest()
+        script = (f"d={EXEC_DIR}; cd /home/kasm-user\n"
+                  f"t=$(echo {_b64(path.encode())} | base64 -d)\n"
+                  f"for i in $(seq 60); do [ $(ls \"$d\"/{rid}.part* 2>/dev/null | grep -vc '\\.t$') -ge {len(chunks)} ] && break; sleep 0.5; done\n"
+                  f"cat \"$d\"/{rid}.part[0-9][0-9][0-9][0-9] > \"$d/{rid}.tmp\"\n"
+                  f"if [ \"$(sha256sum < \"$d/{rid}.tmp\" | cut -c1-64)\" = {digest} ] && mkdir -p \"$(dirname \"$t\")\""
+                  f" && mv \"$d/{rid}.tmp\" \"$t\"; then r=ok; else r=failed; fi\n"
+                  f"echo $r > \"$d/{rid}.rc.t\" && mv \"$d/{rid}.rc.t\" \"$d/{rid}.rc\"\n")
+        _exec_script(kid, rid, script)
+        status = _wait_for(kid, f"{rid}.rc", 45)
+        _cleanup(kid, rid)
+        if status is None or status.strip() != b"ok":
+            raise RuntimeError("The upload did not complete (the path may not be writable for the desktop's user).")
+        return _ok(session_id=kid, path=path, bytes=len(data), sha256=digest)
+    except Exception as e:
+        return _err(str(e))
+
+
+def kasm_download(args, **kw):
+    try:
+        kid = _linux_session(args)
+        path = _target_path(args)
+        rid = secrets.token_hex(8)
+        script = (f"d={EXEC_DIR}; cd /home/kasm-user\n"
+                  f"t=$(echo {_b64(path.encode())} | base64 -d)\n"
+                  "if [ -f \"$t\" ] && [ -r \"$t\" ]; then s=$(stat -c %s \"$t\")\n"
+                  f"  [ \"$s\" -le {FILE_MAX_BYTES} ] && cp \"$t\" \"$d/{rid}.bin\"\n"
+                  "  r=\"$s $(sha256sum < \"$t\" | cut -c1-64)\"\n"
+                  "else r=missing; fi\n"
+                  f"echo \"$r\" > \"$d/{rid}.rc.t\" && mv \"$d/{rid}.rc.t\" \"$d/{rid}.rc\"\n")
+        _exec_script(kid, rid, script)
+        status = _wait_for(kid, f"{rid}.rc", 30)
+        try:
+            if status is None:
+                raise RuntimeError("The desktop did not answer within 30 s.")
+            if status.strip() == b"missing":
+                raise RuntimeError(f"No readable file at {path}.")
+            size, digest = status.split()
+            size = int(size)
+            if size > FILE_MAX_BYTES:
+                raise RuntimeError(f"The file is {size} bytes, more than the {FILE_MAX_BYTES} kasm_download returns. "
+                                   "Compress or split it first with kasm_exec.")
+            data = _fetch(kid, f"{rid}.bin", FILE_MAX_BYTES) or b""
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest.decode():
+                raise RuntimeError("The file changed while it was being read; try again.")
+        finally:
+            _cleanup(kid, rid)
+        try:
+            text = data.decode("utf-8")
+            if "\x00" in text:
+                raise UnicodeDecodeError("utf-8", data, 0, 1, "binary")
+            return _ok(session_id=kid, path=path, bytes=size, sha256=digest.decode(), text=text)
+        except UnicodeDecodeError:
+            return _ok(session_id=kid, path=path, bytes=size, sha256=digest.decode(), content_base64=_b64(data))
+    except Exception as e:
+        return _err(str(e))
+
+
 # ------------------------------------------------------------------------------ schemas
 _SID = {"session_id": {"type": "string",
                        "description": "A session you started or attached to. May be omitted only while you "
@@ -1333,6 +1554,25 @@ _TOOLS = [
          "amount": {"type": "integer", "description": "Wheel clicks, 1-30 (default 5)"},
          "x": {"type": "integer"}, "y": {"type": "integer"},
          "verify_after": {"type": "boolean", "description": _VERIFY}}}),
+    ("kasm_exec", kasm_exec,
+     "Run a shell command in your Linux desktop session (Ubuntu Noble and the like, not Windows or macOS) "
+     "as the desktop's own non-root user, starting in /home/kasm-user. Returns exit_code, stdout and stderr "
+     f"(each up to {EXEC_OUTPUT_BYTES} bytes). Runs with bash; there is no input. A command stops after "
+     f"timeout_seconds (default 30, at most {EXEC_MAX_SECONDS}); start longer work in the background "
+     "(nohup ... > log 2>&1 &) and check on it later. The desktop does not show it.",
+     {"type": "object", "required": ["command"], "properties": {
+         **_SID, "command": {"type": "string", "description": "Shell command or short script."},
+         "timeout_seconds": {"type": "integer", "description": f"1-{EXEC_MAX_SECONDS}, default 30."}}}),
+    ("kasm_upload", kasm_upload,
+     f"Write a file (up to {FILE_MAX_BYTES} bytes) into your Linux desktop session, creating folders as "
+     "needed. Give text for a text file or content_base64 for any file. Relative paths start in /home/kasm-user.",
+     {"type": "object", "required": ["path"], "properties": {
+         **_SID, "path": {"type": "string"}, "text": {"type": "string"},
+         "content_base64": {"type": "string"}}}),
+    ("kasm_download", kasm_download,
+     f"Read a file (up to {FILE_MAX_BYTES} bytes) from your Linux desktop session. Returns text when the "
+     "file is UTF-8 text, otherwise content_base64. Relative paths start in /home/kasm-user.",
+     {"type": "object", "required": ["path"], "properties": {**_SID, "path": {"type": "string"}}}),
     ("kasm_stop", kasm_stop,
      "Stop (destroy) a session you started, when the task is finished or the owner asks. A session you "
      "attached to is released instead and keeps running.",

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 — 2026-11-28
+
+Commands and files in Linux desktop sessions.
+
+- **`kasm_exec`** runs a shell command in a session as the desktop's own non-root user (UID 1000),
+  starting in `/home/kasm-user`, and returns `exit_code`, `stdout` and `stderr` (each up to 200 kB,
+  with the full size when cut). `timeout_seconds` defaults to 30 and is at most 80, because a public
+  proxy cuts a reply at 100 s; longer work goes in the background (`nohup`) and is checked later.
+- **`kasm_upload`** writes a file of up to 1 MB (text, or base64 for any file) and **`kasm_download`**
+  reads one back (text when it is UTF-8, otherwise base64), both checked by SHA-256.
+- How: Kasm's exec API starts the command and returns at once without output, so the command writes
+  its results into `~/Downloads/.kasm-exec` and kasm-use reads them through the desktop's own KasmVNC
+  web server with the session's login, then deletes them. No new host component and no Docker access.
+- These three tools work only in sessions this instance tracks, never as root, and not in Windows or
+  macOS sessions. They need the **Sessions Modify** permission on the API key (0.3.0 had dropped it
+  together with the old exec fallback); without it they answer `Unauthorized` and the rest works.
+
 ## 0.5.11 — 2026-11-28
 
 From ChatGPT's third stress test of the three desktops.
