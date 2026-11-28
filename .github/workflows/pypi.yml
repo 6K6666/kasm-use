@@ -9,6 +9,9 @@ on:
 
 jobs:
   publish:
+    # Trusted Publishing is registered for rchurro/kasm-use only; on a fork this job can only
+    # fail (seen on every v* tag in 6K6666/kasm-use). mcp-registry needs it, so it is skipped too.
+    if: github.repository == 'rchurro/kasm-use'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
