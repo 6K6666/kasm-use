@@ -413,11 +413,16 @@ def _resolve_session(args: dict) -> str:
                        "Pass session_id; kasm_list shows them.")
 
 
+def _status_workspaces() -> set[str]:
+    """Workspaces whose desktop something else prepares (the Windows and macOS controllers)."""
+    listed = f"{os.environ.get('KASM_PILOT_WORKSPACE_ID', '')},{os.environ.get('KASM_STATUS_WORKSPACE_IDS', '')}"
+    return {_kid(item.strip()) for item in listed.split(",") if item.strip()}
+
+
 def _status_file(kid: str) -> str | None:
     """Where this session's readiness is published, or None when no status file applies to it."""
     directory = os.environ.get("KASM_SESSION_STATUS_DIR")
-    listed = f"{os.environ.get('KASM_PILOT_WORKSPACE_ID', '')},{os.environ.get('KASM_STATUS_WORKSPACE_IDS', '')}"
-    workspaces = {_kid(item.strip()) for item in listed.split(",") if item.strip()}
+    workspaces = _status_workspaces()
     creds = _SESSIONS.get(kid) or {}
     if (not directory or not workspaces or not re.fullmatch(r"[a-f0-9]{32}", kid)
             or not (creds.get("pilot") or _kid(creds.get("image_id") or "") in workspaces)):
@@ -918,6 +923,11 @@ def kasm_start(args, **kw):
                 request["rdp_client_type"] = "GUAC"
         if mode is not None:
             request["persistent_profile_mode"] = mode
+        if args.get("github"):
+            if transport == "guac" or _kid(img["image_id"]) in _status_workspaces():
+                return _err("github works only in Linux desktops, not in Windows or macOS sessions.")
+            # Passed as the container's environment at launch: Kasm logs exec commands, not this.
+            request["environment"] = _github_environment()
         started = _call("request_kasm", **request)
         kid = _kid(started["kasm_id"])
         if not (started.get("session_token") and started.get("username")):
@@ -1324,6 +1334,24 @@ def _target_path(args: dict) -> str:
     return path
 
 
+def _github_environment() -> dict:
+    """git and the GitHub API inside the session use this instance's token (fine-grained, repo-scoped)."""
+    token = os.environ.get("KASM_GITHUB_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("No GitHub token is configured for this kasm-use instance (KASM_GITHUB_TOKEN).")
+    return {
+        "GITHUB_TOKEN": token, "GH_TOKEN": token,
+        # Configuration through the environment (git 2.31+): no file to write, nothing in an exec command.
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
+        "GIT_CONFIG_VALUE_0": '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f',
+        "GIT_CONFIG_KEY_1": "user.name",
+        "GIT_CONFIG_VALUE_1": os.environ.get("KASM_GIT_NAME") or "Kasm agent",
+        "GIT_CONFIG_KEY_2": "user.email",
+        "GIT_CONFIG_VALUE_2": os.environ.get("KASM_GIT_EMAIL") or "kasm-agent@users.noreply.github.com",
+    }
+
+
 def kasm_exec(args, **kw):
     try:
         kid = _linux_session(args)
@@ -1490,6 +1518,15 @@ _TOOLS = [
              "type": "string", "enum": ["Enabled", "Disabled"],
              "description": "Explicitly enable or disable a workspace persistent profile at launch. "
                             "Defaults to Kasm policy. Reset is intentionally not supported."
+         },
+         "github": {
+             "type": "boolean",
+             "description": "Linux desktops only: give the session this instance's GitHub access. git clone, "
+                            "commit and push over https://github.com work without a login, and $GITHUB_TOKEN "
+                            "is set for the GitHub API, for example to open a pull request: curl -s -H "
+                            "\"Authorization: Bearer $GITHUB_TOKEN\" https://api.github.com/repos/OWNER/REPO/pulls "
+                            "-d '{\"title\":\"...\",\"head\":\"branch\",\"base\":\"main\"}'. Only the repositories "
+                            "the token allows. Never print the token."
          }
      }}),
     ("kasm_wait", kasm_wait,

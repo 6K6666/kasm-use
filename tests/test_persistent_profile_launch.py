@@ -77,3 +77,41 @@ def test_schema_never_offers_reset():
     assert schema["properties"]["persistent_profile_mode"]["enum"] == [
         "Enabled", "Disabled"]
     assert "Reset" not in schema["properties"]["persistent_profile_mode"]["enum"]
+
+
+# ------------------------------------------------------------ github: true (0.7.0)
+def test_github_passes_the_token_and_git_config_as_launch_environment(launch, monkeypatch):
+    monkeypatch.setenv("KASM_GITHUB_TOKEN", "ghp_test")
+    monkeypatch.setenv("KASM_GIT_NAME", "Claude agent")
+    result = json.loads(tools.kasm_start({"workspace": "AI Agent Development", "github": True}))
+    assert result["ok"] is True
+    env = _request(launch)["environment"]
+    assert env["GITHUB_TOKEN"] == env["GH_TOKEN"] == "ghp_test"
+    assert env["GIT_CONFIG_COUNT"] == "3" and env["GIT_CONFIG_VALUE_1"] == "Claude agent"
+    # The token never appears in a command Kasm would log: only the launch environment carries it.
+    assert all("ghp_test" not in json.dumps(kw) for op, kw in launch if op != "request_kasm")
+
+
+def test_github_without_a_configured_token_refuses_before_launching(launch, monkeypatch):
+    monkeypatch.delenv("KASM_GITHUB_TOKEN", raising=False)
+    result = json.loads(tools.kasm_start({"workspace": "AI Agent Development", "github": True}))
+    assert result["ok"] is False and "KASM_GITHUB_TOKEN" in result["error"]
+    assert not [op for op, _ in launch if op == "request_kasm"]
+
+
+def test_github_is_refused_for_a_controller_prepared_desktop(launch, monkeypatch):
+    monkeypatch.setenv("KASM_GITHUB_TOKEN", "ghp_test")
+    monkeypatch.setenv("KASM_STATUS_WORKSPACE_IDS", "dev")
+    result = json.loads(tools.kasm_start({"workspace": "AI Agent Development", "github": True}))
+    assert result["ok"] is False and "only in Linux desktops" in result["error"]
+
+
+def test_github_environment_makes_git_answer_with_the_token(monkeypatch, tmp_path):
+    import subprocess
+    monkeypatch.setenv("KASM_GITHUB_TOKEN", "ghp_test")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), **tools._github_environment()}
+    out = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
+                         capture_output=True, text=True, env=env, timeout=10).stdout
+    assert "username=x-access-token" in out and "password=ghp_test" in out
+    name = subprocess.run(["git", "config", "user.name"], capture_output=True, text=True, env=env).stdout
+    assert name.strip() == "Kasm agent"

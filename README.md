@@ -54,7 +54,7 @@ MCP client are the most useful details.
 | --- | --- |
 | `kasm_list` | Workspaces you can start, and your running sessions. With more than one session of your own, every other tool needs `session_id` |
 | `kasm_attach` | Take over a running session the owner launched from the Kasm dashboard under the instance's own user (off unless `KASM_ATTACH=true`; see [Security model](#security-model)) |
-| `kasm_start` | Start a workspace; returns its `state`, and `ready: true` once the desktop has drawn |
+| `kasm_start` | Start a workspace; returns its `state`, and `ready: true` once the desktop has drawn. `github: true` (Linux desktops) gives git and `$GITHUB_TOKEN` in the session this instance's GitHub token |
 | `kasm_wait` | Wait until a session is ready; returns its state (`ready`, `preparing`, `queued`, `failed`) |
 | `kasm_look` | Live screenshot of the session, returned as an image (~1 s) |
 | `kasm_click` | Click at x,y in the latest screenshot's coordinates |
@@ -98,6 +98,8 @@ What a call costs on the server (measured 2026-11-27 on an Ubuntu Noble session,
 | --- | --- | --- |
 | `KASM_API_URL` | yes | e.g. `https://kasm.example.com` |
 | `KASM_API_KEY` / `KASM_API_KEY_SECRET` | yes | the API key pair |
+| `KASM_GITHUB_TOKEN` | no | a GitHub token (use a fine-grained one limited to the repositories agents may push to) given to sessions started with `github: true` |
+| `KASM_GIT_NAME` / `KASM_GIT_EMAIL` | no | git author for those sessions (default `Kasm agent` / `kasm-agent@users.noreply.github.com`) |
 | `KASM_USER_ID` | yes | the Kasm user sessions are created for |
 | `KASM_VERIFY_TLS` | no | `false` to accept a self-signed Kasm certificate (default `true`) |
 | `KASM_SESSION_STATE_FILE` | no | private JSON file for reconnecting to tracked sessions after a kasm-use restart; stores no login tokens; several client processes may share one file (each save locks it and merges) |
@@ -214,7 +216,13 @@ So the boundary is kasm-use itself:
   command writes its output into a hidden folder of the session's `~/Downloads`
   (`.kasm-exec`), and kasm-use reads it back through that desktop's own KasmVNC web server with the
   session's login, then deletes it. A workspace with downloads turned off in Kasm refuses these tools.
-  No screenshot API.
+  **Kasm records every exec command in its own log** (Admin → Logging), so `kasm_exec` commands and
+  `kasm_upload` contents end up there: never pass a secret through them. No screenshot API.
+- **GitHub access goes in at launch, not through exec.** With `github: true`, `kasm_start` passes the
+  token and git's configuration (`GIT_CONFIG_*`, a credential helper that reads `$GITHUB_TOKEN`) as the
+  new session's environment. Kasm keeps that in its session record while the session lives and does
+  not log it. Anything in the session, the agent included, can read the token: give the instance a
+  fine-grained token limited to the repositories agents may push to.
 
 What that means for you:
 

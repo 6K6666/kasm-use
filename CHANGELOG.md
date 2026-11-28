@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 — 2026-11-28
+
+- **`kasm_start` takes `github: true`** (Linux desktops): the session gets the instance's GitHub token
+  (`KASM_GITHUB_TOKEN`) as `$GITHUB_TOKEN` / `$GH_TOKEN`, and git is configured through the environment
+  (`GIT_CONFIG_*`: a credential helper for https://github.com that reads the token, plus
+  `KASM_GIT_NAME` / `KASM_GIT_EMAIL` as author). Clone, commit and push need no login; a pull request
+  is one `curl` to the GitHub API (the parameter's description shows it). The token goes in as the
+  container's launch environment because Kasm logs every exec command, and with it anything sent
+  through `kasm_exec` or `kasm_upload`; the README now says so.
+
 ## 0.6.0 — 2026-11-28
 
 Commands and files in Linux desktop sessions.
