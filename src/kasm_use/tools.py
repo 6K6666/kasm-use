@@ -17,11 +17,14 @@ So kasm-use checks the pilot's owner and workspace before requesting a login lin
 never returns tokens or keys to the model, and
 doesn't use Kasm's exec or screenshot APIs at all.
 
-Configuration comes from the environment only:
+Environment settings:
   KASM_API_URL, KASM_API_KEY, KASM_API_KEY_SECRET  - a Kasm API key (see README for permissions)
   KASM_USER_ID       - the Kasm user sessions are created for, so the owner can watch/take over
   KASM_VERIFY_TLS    - "false" to accept a self-signed Kasm certificate (default: verify)
   KASM_WORKSPACE_ALLOW - optional comma-separated workspace names; only these are listed and startable
+  KASM_WORKSPACE_ALLOW_FILE - overrides KASM_WORKSPACE_ALLOW with a file read on every list or start.
+                       Separate names with commas or newlines. A line that is just * allows all enabled workspaces.
+                       An empty file allows none, and an unreadable file returns an error.
   KASM_USE_SCREEN    - optional WIDTHxHEIGHT asked of each new desktop (default: the image's own size)
   KASM_ATTACH        - "true" lets kasm_attach take over sessions KASM_USER_ID launched from the
                        dashboard, and kasm_list show them (default: off). Meant for an account
@@ -57,6 +60,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from . import guac, vnc
 
@@ -731,9 +735,20 @@ def _starting(kid: str) -> bool:
 
 
 def _allowed(images: list) -> list:
-    """The workspaces this instance may list and start: all of them unless KASM_WORKSPACE_ALLOW names some."""
-    names = {name.strip().casefold() for name in os.environ.get("KASM_WORKSPACE_ALLOW", "").split(",") if name.strip()}
-    if not names:
+    """Filter workspaces against the current file or environment allow-list."""
+    path = os.environ.get("KASM_WORKSPACE_ALLOW_FILE")
+    if path is not None:
+        try:
+            contents = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Workspace allow-list file {path} cannot be read: {exc}") from exc
+        if any(line.strip() == "*" for line in contents.splitlines()):  # only a whole * line
+            return images
+        contents = contents.replace("\n", ",")
+    else:
+        contents = os.environ.get("KASM_WORKSPACE_ALLOW", "")
+    names = {name.strip().casefold() for name in contents.split(",") if name.strip()}
+    if path is None and not names:
         return images
     return [i for i in images if isinstance(i.get("friendly_name"), str) and i["friendly_name"].strip().casefold() in names]
 
@@ -901,8 +916,9 @@ def kasm_start(args, **kw):
         if mode not in (None, "Enabled", "Disabled"):
             return _err("persistent_profile_mode must be Enabled or Disabled")
         images = _call("get_images").get("images", [])
+        allowed_images = _allowed(images)
         try:
-            img = _resolve_workspace(_allowed(images), workspace)
+            img = _resolve_workspace(allowed_images, workspace)
         except ValueError:
             try:
                 _resolve_workspace(images, workspace)

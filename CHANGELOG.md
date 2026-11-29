@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-11-29
 
+- `KASM_WORKSPACE_ALLOW_FILE` is read on every list or start call, so access can change without a restart.
 - The PyPI publish job (and the MCP Registry listing after it) now runs only in `rchurro/kasm-use`, because on forks it failed on every tag.
 
 ## 0.7.0 — 2026-11-28
