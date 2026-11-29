@@ -45,6 +45,14 @@ def test_allow_file_star_allows_all(allow_file):
     assert tools._allowed(IMAGES) == IMAGES
     allow_file.write_text("*\nBrowser QA")  # a * line wins over names beside it
     assert tools._allowed(IMAGES) == IMAGES
+    allow_file.write_text("Browser QA,*")  # * inside a comma list is not the wildcard
+    assert tools._allowed(IMAGES) == [IMAGES[1]]
+
+
+def test_env_star_is_not_a_wildcard(monkeypatch):
+    monkeypatch.delenv("KASM_WORKSPACE_ALLOW_FILE", raising=False)
+    monkeypatch.setenv("KASM_WORKSPACE_ALLOW", "Browser QA,*")
+    assert tools._allowed(IMAGES) == [IMAGES[1]]
 
 
 def test_allow_file_empty_allows_nothing(allow_file):
