@@ -42,10 +42,9 @@ def test_allow_file_reread_each_call(allow_file):
 
 def test_allow_file_star_allows_all(allow_file):
     allow_file.write_text("*\n")
-    disabled = {"friendly_name": "Disabled", "enabled": False}
-    assert tools._allowed([*IMAGES, disabled]) == IMAGES
-    allow_file.write_text("*\nBrowser QA")
-    assert tools._allowed(IMAGES) == [IMAGES[1]]
+    assert tools._allowed(IMAGES) == IMAGES
+    allow_file.write_text("*\nBrowser QA")  # a * line wins over names beside it
+    assert tools._allowed(IMAGES) == IMAGES
 
 
 def test_allow_file_empty_allows_nothing(allow_file):

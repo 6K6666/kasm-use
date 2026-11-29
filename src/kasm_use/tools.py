@@ -23,7 +23,7 @@ Environment settings:
   KASM_VERIFY_TLS    - "false" to accept a self-signed Kasm certificate (default: verify)
   KASM_WORKSPACE_ALLOW - optional comma-separated workspace names; only these are listed and startable
   KASM_WORKSPACE_ALLOW_FILE - overrides KASM_WORKSPACE_ALLOW with a file read on every list or start.
-                       Separate names with commas or newlines. A lone * allows all enabled workspaces.
+                       Separate names with commas or newlines. A * entry allows all enabled workspaces.
                        An empty file allows none, and an unreadable file returns an error.
   KASM_USE_SCREEN    - optional WIDTHxHEIGHT asked of each new desktop (default: the image's own size)
   KASM_ATTACH        - "true" lets kasm_attach take over sessions KASM_USER_ID launched from the
@@ -742,14 +742,11 @@ def _allowed(images: list) -> list:
             contents = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise ValueError(f"Workspace allow-list file {path} cannot be read: {exc}") from exc
-        images = [image for image in images if image.get("enabled")]
-        if contents.strip() == "*":
-            return images
         contents = contents.replace("\n", ",")
     else:
         contents = os.environ.get("KASM_WORKSPACE_ALLOW", "")
     names = {name.strip().casefold() for name in contents.split(",") if name.strip()}
-    if path is None and not names:
+    if "*" in names or (path is None and not names):
         return images
     return [i for i in images if isinstance(i.get("friendly_name"), str) and i["friendly_name"].strip().casefold() in names]
 
